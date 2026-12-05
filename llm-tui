@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+import argparse
+import curses
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
+
+
+ROOT = Path(__file__).resolve().parent
+RUNTIME = ROOT / "runtime"
+STATE = ROOT / "state"
+UNIT = "llm-tui-model.service"
+DESCRIPTION = "llm-tui model "
+ACTIVE = {"active", "activating", "deactivating", "reloading"}
+SHARD = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+HTTP = build_opener(ProxyHandler({}))
+
+
+@dataclass
+class Model:
+    id: str
+    label: str
+    backend: str
+    detail: str
+    host: str
+    port: int
+    config: dict
+    files: list[Path]
+
+    @property
+    def url(self):
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}"
+
+
+def expand(value, directory):
+    if isinstance(value, str):
+        return value.replace("@models@", str(directory)).replace("@runtime@", str(RUNTIME))
+    if isinstance(value, list):
+        return [expand(item, directory) for item in value]
+    if isinstance(value, dict):
+        return {key: expand(item, directory) for key, item in value.items()}
+    return value
+
+
+def config_value(name, default):
+    env_file = ROOT / ".env"
+    try:
+        lines = env_file.read_text().splitlines()
+    except FileNotFoundError:
+        return default
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip().removeprefix("export ") == name:
+            parts = shlex.split(value, comments=True)
+            if not parts:
+                break
+            if len(parts) != 1:
+                raise ValueError(f"Quote the {name} value in {env_file} if it contains spaces")
+            return parts[0] or default
+    return default
+
+
+def models_dir():
+    directory = config_value("MODELS_DIR", "~/Models")
+    return (ROOT / Path(os.path.expandvars(directory)).expanduser()).resolve()
+
+
+def shards(path):
+    match = SHARD.fullmatch(path.name)
+    if not match:
+        return [path]
+    base, number, count = match.groups()
+    if int(number) != 1:
+        return []
+    return [path.with_name(f"{base}-{i:05d}-of-{count}.gguf") for i in range(1, int(count) + 1)]
+
+
+def catalog():
+    directory = models_dir()
+    profiles = json.loads((ROOT / "profiles.json").read_text())
+    result = {}
+    for path in sorted(directory.glob("*.gguf"), key=lambda item: item.name.casefold()):
+        name = path.name
+        if not path.is_file() or name.lower().startswith(("mmproj", "mtp")) or "dflash" in name.lower():
+            continue
+        files = shards(path)
+        if not files:
+            continue
+        qwen4 = name.startswith("Qwen4-35B-A3B-")
+        supported_q4 = name.startswith("Qwen4-35B-A3B-UD-Q4_K_M-")
+        mmproj = directory / "mmproj-Qwen4-35B-A3B-BF16.gguf"
+        config = {"model": str(path), "context": 204800 if supported_q4 else 262144, "args": []}
+        if qwen4:
+            config["args"] += ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"]
+        if supported_q4:
+            config["args"] += ["-ncmoe", "4", "--spec-type", "none"]
+        vision = supported_q4 and mmproj.is_file()
+        if vision:
+            config["args"] += ["--mmproj", str(mmproj)]
+        size = sum(file.stat().st_size for file in files if file.is_file()) / 2**30
+        label = re.sub(r"-00001-of-\d{5}$", "", path.stem)
+        detail = f"Vulkan | {config['context'] // 1024}K | {size:.1f} GiB"
+        if vision:
+            detail += " | Vision"
+        if any(not file.is_file() for file in files):
+            detail += " | missing shard"
+        model_id = f"llama:{name}"
+        result[model_id] = Model(model_id, label, "llama", detail, "127.0.0.1", 8080, config, files)
+    for profile in profiles:
+        profile = expand(profile, directory)
+        model_id = profile["id"]
+        files = [Path(item) for item in profile["files"]]
+        detail = profile["detail"] + (" | missing files" if any(not file.is_file() for file in files) else "")
+        host = config_value(profile["host_env"], profile["host"]) if "host_env" in profile else profile["host"]
+        result[model_id] = Model(model_id, profile["label"], "strata", detail, host, profile["port"], profile, files)
+    return result
+
+
+def model_from(models, model_id):
+    if model_id in models:
+        return models[model_id]
+    raise ValueError(f"Unknown model {model_id!r}. Use 'llm-tui list'.")
+
+
+def run(arguments, check=True, capture=True):
+    result = subprocess.run(arguments, text=True, capture_output=capture)
+    if check and result.returncode:
+        raise RuntimeError((result.stderr or result.stdout or f"{arguments[0]} exited with {result.returncode}").strip())
+    return result
+
+
+def service():
+    result = run(["systemctl", "--user", "show", UNIT, "-p", "ActiveState", "-p", "MainPID", "-p", "Description"], check=False)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if "ActiveState" not in values:
+        raise RuntimeError(result.stderr.strip() or "Cannot read the systemd user service")
+    return values["ActiveState"], values.get("MainPID", "0"), values.get("Description", "").removeprefix(DESCRIPTION)
+
+
+def ready(model):
+    try:
+        with HTTP.open(model.url + "/health", timeout=0.3) as response:
+            body = json.load(response)
+        return body.get("status") == "ok" and (model.backend != "strata" or body.get("loaded") is True)
+    except (OSError, URLError, ValueError):
+        return False
+
+
+def status(models):
+    state, pid, model_id = service()
+    model = models.get(model_id)
+    if state in ("active", "activating"):
+        phase = "Ready" if model and ready(model) else "Loading"
+        return phase, model, pid
+    return {"deactivating": "Stopping", "failed": "Failed"}.get(state, "Stopped"), model, pid
+
+
+def check_model(model):
+    missing = [str(file) for file in model.files if not file.is_file()]
+    if missing:
+        raise ValueError("Missing model files:\n" + "\n".join(missing))
+    if model.backend == "llama":
+        files = [RUNTIME / "llama/llama-server"]
+    else:
+        profile = model.config
+        config = profile["engine"]
+        files = [Path(config["exe"]), Path(profile["terminal"]) / "serve/server.py", RUNTIME / "strata-release/python/bin/python3"]
+        if "vision" in config:
+            files.append(Path(config["vision"]["exe"]))
+    for file in files:
+        if not file.is_file():
+            raise ValueError(f"Missing runtime file: {file}")
+    if (model.backend == "llama" or model.config.get("api_key")) and not (STATE / f"{model.backend}.key").is_file():
+        raise ValueError(f"Missing API key file: {STATE / (model.backend + '.key')}")
+
+
+def port_open(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def unload(state):
+    if state in ACTIVE:
+        run(["systemctl", "--user", "stop", UNIT])
+    deadline = time.monotonic() + 4
+    while True:
+        result = run(["systemctl", "--user", "show", UNIT, "-p", "LoadState", "-p", "ActiveState"], check=False)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if fields.get("LoadState") == "not-found":
+            return
+        if fields.get("ActiveState") == "failed":
+            run(["systemctl", "--user", "reset-failed", UNIT], check=False)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"systemd did not unload {UNIT}")
+        time.sleep(0.1)
+
+
+def stop():
+    with (STATE / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state, _, _ = service()
+        unload(state)
+    return "Model stopped"
+
+
+def start(model, models):
+    check_model(model)
+    with (STATE / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state, _, current_id = service()
+        if state in ("active", "activating") and current_id == model.id:
+            return f"{model.label} is already started"
+        current = models.get(current_id) if state in ACTIVE else None
+        owns_port = current and (current.host, current.port) == (model.host, model.port)
+        if not owns_port and port_open(model.host, model.port):
+            raise RuntimeError(f"{model.host}:{model.port} is already listening. Stop that server before starting this model.")
+        unload(state)
+        run(["systemd-run", "--user", f"--unit={UNIT}", f"--description={DESCRIPTION}{model.id}",
+             f"--working-directory={ROOT}", "--service-type=exec", "--property=LimitRTTIME=infinity",
+             "--property=TimeoutStopSec=45s", "--property=KillMode=mixed", sys.executable, str(ROOT / "llm-tui"), "serve", model.id])
+    return f"Starting {model.label}. API {model.url}/v1"
+
+
+def serve(model):
+    check_model(model)
+    env = os.environ.copy()
+    if model.backend == "llama":
+        cfg = model.config
+        command = [str(RUNTIME / "llama/llama-server"), "-m", cfg["model"], "--jinja", "-ngl", "99", "-np", "1",
+                   "-c", str(cfg["context"]), "-fa", "on", "--cache-type-k", "q5_1", "--cache-type-v", "q5_1",
+                   "--reasoning-format", "deepseek", "--cache-reuse", "256", "--sleep-idle-seconds", "-1",
+                   "--alias", Path(cfg["model"]).stem, "--api-key-file", str(STATE / "llama.key"), *cfg["args"]]
+    else:
+        profile = model.config
+        terminal = Path(profile["terminal"])
+        cfg_path = STATE / "strata-engine.json"
+        temp_path = cfg_path.with_suffix(".new")
+        temp_path.write_text(json.dumps(profile["engine"], indent=2) + "\n")
+        temp_path.replace(cfg_path)
+        env.update({"PYTHONPATH": str(terminal), "PYTHONDONTWRITEBYTECODE": "1",
+                    "STRATA_API_KEY": (STATE / "strata.key").read_text().strip() if profile.get("api_key") else "none",
+                    "STRATA_RUNTIME_DIR": str(STATE / "strata"), "XDG_STATE_HOME": str(STATE),
+                    "XDG_CACHE_HOME": str(STATE / "cache")})
+        command = [str(RUNTIME / "strata-release/python/bin/python3"), str(terminal / "serve/server.py"),
+                   "--engine", "strata", "--config", str(cfg_path), "--parallel", "1", "--offline"]
+    command += ["--host", model.host, "--port", str(model.port)]
+    os.execve(command[0], command, env)
+
+
+def write_line(screen, row, column, line, style=0):
+    height, width = screen.getmaxyx()
+    if 0 <= row < height and 0 <= column < width - 1:
+        try:
+            screen.addnstr(row, column, line, width - column - 1, style)
+        except curses.error:
+            pass
+
+
+def journal(follow=False):
+    args = ["journalctl", "--user", "-u", UNIT, "-n", "60", "--no-pager"]
+    return run(args + (["-f"] if follow else []), capture=False).returncode
+
+
+def terminal_styles():
+    styles = {"accent": curses.A_BOLD, "muted": curses.A_DIM, "rule": curses.A_DIM,
+              "focus": curses.A_REVERSE | curses.A_BOLD, "ready": curses.A_BOLD,
+              "busy": curses.A_BOLD, "failed": curses.A_BOLD, "llama": curses.A_BOLD,
+              "strata": curses.A_BOLD}
+    if not curses.has_colors() or curses.COLORS < 8:
+        return styles
+    try:
+        curses.use_default_colors()
+        background = -1
+    except curses.error:
+        background = curses.COLOR_BLACK
+    palette = {
+        "accent": (81, -1, curses.COLOR_CYAN, -1),
+        "muted": (249, -1, curses.COLOR_WHITE, -1),
+        "rule": (240, -1, curses.COLOR_BLUE, -1),
+        "focus": (231, 24, curses.COLOR_WHITE, curses.COLOR_BLUE),
+        "ready": (120, -1, curses.COLOR_GREEN, -1),
+        "busy": (221, -1, curses.COLOR_YELLOW, -1),
+        "failed": (210, -1, curses.COLOR_RED, -1),
+        "llama": (117, -1, curses.COLOR_CYAN, -1),
+        "strata": (183, -1, curses.COLOR_MAGENTA, -1),
+    }
+    for pair, (name, (fg, bg, basic_fg, basic_bg)) in enumerate(palette.items(), start=1):
+        if pair >= curses.COLOR_PAIRS:
+            break
+        fg, bg = (fg, bg) if curses.COLORS >= 256 else (basic_fg, basic_bg)
+        curses.init_pair(pair, fg, background if bg == -1 else bg)
+        weight = curses.A_NORMAL if name in ("muted", "rule") else curses.A_BOLD
+        styles[name] = curses.color_pair(pair) | weight
+    return styles
+
+
+def write_keys(screen, row, width, styles):
+    column = 2
+    bindings = [("↑↓", "Select"), ("Enter", "Start/switch"), ("s", "Stop"), ("l", "Logs"),
+                ("r", "Refresh"), ("q", "Exit")]
+    if width < 72:
+        bindings = [("↑↓", "Move"), ("↵", "Start"), ("s", "Stop"), ("l", "Logs"), ("q", "Exit")]
+    for key, label in bindings:
+        write_line(screen, row, column, key, styles["accent"])
+        write_line(screen, row, column + len(key) + 1, label, styles["muted"])
+        column += len(key) + len(label) + 4
+
+
+def tui(screen, models):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    styles = terminal_styles()
+    curses.set_escdelay(25)
+    screen.keypad(True)
+    screen.timeout(850)
+    selected = offset = 0
+    message = ""
+    message_style = styles["muted"]
+    directory = models_dir()
+    while True:
+        items = list(models.values())
+        selected = min(selected, max(len(items) - 1, 0))
+        phase, active, pid = status(models)
+        screen.erase()
+        h, w = screen.getmaxyx()
+        write_line(screen, 0, 2, "LLM TUI", styles["accent"])
+        write_line(screen, 0, 13, "Model control", styles["muted"])
+        phase_style = styles[{"Ready": "ready", "Loading": "busy", "Stopping": "busy", "Failed": "failed"}.get(phase, "muted")]
+        phase_label = f"● {phase.upper()}"
+        write_line(screen, 2, 2, phase_label, phase_style)
+        if active and phase != "Stopped":
+            write_line(screen, 2, len(phase_label) + 5, active.label, curses.A_BOLD)
+            endpoint = f"{active.url}/v1" + (f"  ·  PID {pid}" if pid != "0" else "")
+        else:
+            endpoint = str(directory)
+        write_line(screen, 3, 2, endpoint, styles["muted"])
+        write_line(screen, 4, 2, "─" * (w - 4), styles["rule"])
+        visible = max(0, (h - 9) // 2)
+        offset = max(0, min(offset, selected))
+        offset = max(offset, selected - visible + 1)
+        for i in range(offset, min(len(items), offset + visible)):
+            item = items[i]
+            row = 6 + (i - offset) * 2
+            focused = i == selected
+            is_active = active and active.id == item.id and phase != "Stopped"
+            name_style = styles["focus"] if focused else curses.A_BOLD
+            badge_style = styles["focus"] if focused else styles[item.backend]
+            if focused:
+                write_line(screen, row, 2, " " * (w - 3), name_style)
+            write_line(screen, row, 2, "›" if focused else " ", name_style)
+            write_line(screen, row, 5, item.backend.upper(), badge_style)
+            marker = f" [{phase.lower()}]" if is_active else ""
+            write_line(screen, row, 13, item.label + marker, name_style)
+            detail_style = styles["busy"] if " | missing " in item.detail else styles["muted"]
+            write_line(screen, row + 1, 13, item.detail, detail_style)
+        if not items and visible:
+            write_line(screen, 6, 2, "No model files found", styles["busy"])
+        write_line(screen, h - 3, 2, message, message_style)
+        write_line(screen, h - 2, 2, "─" * (w - 4), styles["rule"])
+        write_keys(screen, h - 1, w, styles)
+        screen.refresh()
+        key = screen.getch()
+        if key in (27, ord("q")):
+            return
+        if key in (curses.KEY_UP, ord("k")) and items:
+            selected = (selected - 1) % len(items)
+        elif key in (curses.KEY_DOWN, ord("j")) and items:
+            selected = (selected + 1) % len(items)
+        elif key in (curses.KEY_HOME, ord("g")):
+            selected = 0
+        elif key in (curses.KEY_END, ord("G")) and items:
+            selected = len(items) - 1
+        try:
+            if key in (10, 13, curses.KEY_ENTER) and items:
+                message = start(items[selected], models)
+                message_style = styles["busy"]
+            elif key == ord("s"):
+                message = stop()
+                message_style = styles["muted"]
+            elif key == ord("r"):
+                directory = models_dir()
+                models = catalog()
+                message = "Model list refreshed"
+                message_style = styles["muted"]
+            elif key == ord("l"):
+                curses.endwin()
+                try:
+                    journal()
+                    input("\nPress Enter to return…")
+                finally:
+                    screen.clear()
+        except (OSError, RuntimeError, ValueError) as error:
+            message = str(error).replace("\n", " | ")
+            message_style = styles["failed"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Manage one local llama.cpp or Strata model at a time")
+    commands = parser.add_subparsers(dest="command")
+    for name in ("list", "start", "stop", "status", "logs", "serve"):
+        command = commands.add_parser(name)
+        if name in ("start", "serve"):
+            command.add_argument("id")
+        if name == "logs":
+            command.add_argument("-f", "--follow", action="store_true")
+    args = parser.parse_args()
+    if args.command == "logs":
+        return journal(args.follow)
+    if args.command == "stop":
+        print(stop())
+        return 0
+    models = catalog()
+    if args.command == "list":
+        for model in models.values():
+            print(f"{model.id}\t{model.detail}")
+    elif args.command == "start":
+        print(start(model_from(models, args.id), models))
+    elif args.command == "serve":
+        serve(model_from(models, args.id))
+    elif args.command == "status":
+        phase, model, pid = status(models)
+        print(f"{phase}\t{model.id if model else '-'}\t{pid}\t{model.url + '/v1' if model else '-'}")
+    elif sys.stdin.isatty() and sys.stdout.isatty():
+        curses.wrapper(tui, models)
+    else:
+        parser.print_help()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

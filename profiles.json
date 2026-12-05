@@ -1,0 +1,195 @@
+[
+  {
+    "id": "strata:qwen4",
+    "label": "Qwen4-35B-A3B UD-Q4_K_M",
+    "detail": "HIP | 256K | Vision + MTP",
+    "host": "127.0.0.1",
+    "host_env": "STRATA_HOST",
+    "port": 18782,
+    "api_key": true,
+    "terminal": "@runtime@/strata-qwen4/terminal",
+    "files": [
+      "@models@/strata/qwen4/pack/tokenizer/chat_template.jinja",
+      "@models@/strata/qwen4/pack/index.txt",
+      "@models@/strata/qwen4/pack/dense.bin",
+      "@models@/strata/qwen4/mtp-rt/dense.bin",
+      "@models@/strata/qwen4/mtp-rt/experts.bin",
+      "@models@/strata/qwen4/trunk40.gguf",
+      "@models@/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+      "@models@/strata/qwen4/expert-profile.bin",
+      "@models@/mmproj-Qwen4-35B-A3B-BF16.gguf"
+    ],
+    "engine": {
+      "exe": "@runtime@/strata-qwen4/strata",
+      "cwd": "@models@/strata/qwen4",
+      "tokenizer": "@models@/strata/qwen4/pack/tokenizer",
+      "model_name": "Qwen4-35B-A3B-UD-Q4_K_M",
+      "gpu": [
+        0
+      ],
+      "args": [
+        "--pack",
+        "@models@/strata/qwen4/pack",
+        "--native",
+        "@models@/strata/qwen4/trunk40.gguf",
+        "--native-dense-gguf",
+        "@models@/strata/qwen4/trunk40.gguf",
+        "--ple-gguf",
+        "@models@/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+        "--ple-io",
+        "direct",
+        "--expert-profile",
+        "@models@/strata/qwen4/expert-profile.bin",
+        "--expert-cache",
+        "auto",
+        "--prefill",
+        "4096",
+        "--max-context",
+        "262144",
+        "--kv",
+        "int8",
+        "--kv-resident",
+        "32768",
+        "--spec",
+        "4",
+        "--spec-min-p",
+        "0.5",
+        "--mtp",
+        "@models@/strata/qwen4/mtp-rt",
+        "--vram-reserve-mib",
+        "1536",
+        "--ram-keep-gib",
+        "8"
+      ],
+      "env": {
+        "STRATA_HIP_FAST_DEC": "0",
+        "STRATA_NO_ARENA_THP": "1"
+      },
+      "vision": {
+        "exe": "@runtime@/strata-qwen4/strata-vision",
+        "mmproj": "@models@/mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "model": "@models@/strata/qwen4/trunk40.gguf",
+        "gpu": false,
+        "threads": 12,
+        "max_tokens": 960
+      }
+    }
+  },
+  {
+    "id": "strata:iq2_xs-256k",
+    "label": "Qwen3.8-Flash-Next IQ2_XS",
+    "detail": "HIP | 256K | MTP",
+    "host": "127.0.0.1",
+    "port": 18781,
+    "terminal": "@runtime@/strata-release",
+    "files": [
+      "@models@/strata/flash-next/packs/iq2_xs/tokenizer/chat_template.jinja",
+      "@models@/strata/flash-next/packs/iq2_xs/index.txt",
+      "@models@/strata/flash-next/packs/iq2_xs/dense.bin",
+      "@models@/strata/flash-next/mtp/rt/dense.bin",
+      "@models@/strata/flash-next/mtp/rt/experts.bin",
+      "@models@/strata/flash-next/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+      "@models@/strata/flash-next/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf",
+      "@runtime@/strata-release/data/expert-profile.bin"
+    ],
+    "engine": {
+      "args": [
+        "--pack",
+        "@models@/strata/flash-next/packs/iq2_xs",
+        "--native",
+        "@models@/strata/flash-next/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+        "--ple-gguf",
+        "@models@/strata/flash-next/models/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf",
+        "--expert-profile",
+        "@runtime@/strata-release/data/expert-profile.bin",
+        "--expert-cache",
+        "auto",
+        "--prefill",
+        "auto",
+        "--spec",
+        "4",
+        "--spec-min-p",
+        "0.5",
+        "--mtp",
+        "@models@/strata/flash-next/mtp/rt",
+        "--max-context",
+        "262144",
+        "--kv",
+        "int8",
+        "--resident-experts"
+      ],
+      "backend": "hip",
+      "cwd": "@runtime@/strata-release",
+      "drafting": "mtp",
+      "engine_ready_s": 884,
+      "env": {
+        "STRATA_RESIDENT_HEADROOM_GIB": "6"
+      },
+      "exe": "@runtime@/strata-rx7900/strata",
+      "model_name": "qwen3.8-flash-next-iq2_xs",
+      "tokenizer": "@models@/strata/flash-next/packs/iq2_xs/tokenizer",
+      "lib_dirs": [
+        "@runtime@/strata-rx7900"
+      ]
+    }
+  },
+  {
+    "id": "strata:iq3_xxs-200k",
+    "label": "Qwen3.8-Flash-Next IQ3_XXS",
+    "detail": "HIP | 200K | MTP",
+    "host": "127.0.0.1",
+    "port": 18781,
+    "terminal": "@runtime@/strata-release",
+    "files": [
+      "@models@/strata/flash-next/packs/iq3_xxs/tokenizer/chat_template.jinja",
+      "@models@/strata/flash-next/packs/iq3_xxs/index.txt",
+      "@models@/strata/flash-next/packs/iq3_xxs/dense.bin",
+      "@models@/strata/flash-next/mtp/rt/dense.bin",
+      "@models@/strata/flash-next/mtp/rt/experts.bin",
+      "@models@/strata/flash-next/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "@models@/strata/flash-next/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+      "@runtime@/strata-release/data/expert-profile.bin"
+    ],
+    "engine": {
+      "args": [
+        "--pack",
+        "@models@/strata/flash-next/packs/iq3_xxs",
+        "--native",
+        "@models@/strata/flash-next/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "--ple-gguf",
+        "@models@/strata/flash-next/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+        "--expert-profile",
+        "@runtime@/strata-release/data/expert-profile.bin",
+        "--expert-cache",
+        "auto",
+        "--prefill",
+        "auto",
+        "--spec",
+        "4",
+        "--spec-min-p",
+        "0.5",
+        "--mtp",
+        "@models@/strata/flash-next/mtp/rt",
+        "--max-context",
+        "204800",
+        "--kv",
+        "int8",
+        "--resident-experts"
+      ],
+      "backend": "hip",
+      "cwd": "@runtime@/strata-release",
+      "drafting": "mtp",
+      "engine_ready_s": 946,
+      "env": {
+        "STRATA_RESIDENT_PIN": "0",
+        "STRATA_RESIDENT_HEADROOM_GIB": "6"
+      },
+      "exe": "@runtime@/strata-rx7900/strata",
+      "model_name": "qwen3.8-flash-next-iq3_xxs",
+      "tokenizer": "@models@/strata/flash-next/packs/iq3_xxs/tokenizer",
+      "lib_dirs": [
+        "@runtime@/strata-rx7900"
+      ]
+    }
+  }
+]
